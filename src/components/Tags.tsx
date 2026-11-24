@@ -7,11 +7,13 @@ interface TagChipsProps {
   tags: string[];
   selected: Set<string>;
   onToggle: (tag: string) => void;
+  onLongPressTag?: (tag: string) => void;
+  longPressTags?: string[];
   emptyLabel?: string;
   disabled?: boolean;
 }
 
-export function TagChips({ tags, selected, onToggle, emptyLabel, disabled = false }: TagChipsProps) {
+export function TagChips({ tags, selected, onToggle, onLongPressTag, longPressTags, emptyLabel, disabled = false }: TagChipsProps) {
   if (tags.length === 0) {
     return emptyLabel ? <Text style={styles.emptyLabel}>{emptyLabel}</Text> : null;
   }
@@ -25,12 +27,23 @@ export function TagChips({ tags, selected, onToggle, emptyLabel, disabled = fals
     >
       {tags.map((tag) => {
         const active = selected.has(tag);
+        const rename = !disabled && onLongPressTag && longPressTags?.includes(tag)
+          ? () => {
+              void Haptics.selectionAsync().catch(() => undefined);
+              onLongPressTag(tag);
+            }
+          : undefined;
         return (
           <Pressable
+            accessibilityActions={rename ? [{ name: 'rename', label: 'Renommer la catégorie' }] : undefined}
             accessibilityRole="button"
             accessibilityState={{ selected: active, disabled }}
             disabled={disabled}
             key={tag}
+            onAccessibilityAction={rename ? (event) => {
+              if (event.nativeEvent.actionName === 'rename') rename();
+            } : undefined}
+            onLongPress={rename}
             onPress={() => {
               void Haptics.selectionAsync();
               onToggle(tag);

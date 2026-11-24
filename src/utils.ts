@@ -52,6 +52,15 @@ export function filterByTags<T extends MediaItem | TextItem>(items: T[], filters
   return items.filter((item) => itemTags(item).some((tag) => filters.has(tag)));
 }
 
+export function filterHooks(items: MediaItem[], filters: Set<string>, influNames: ReadonlyMap<string, string>) {
+  if (filters.size === 0) return items.filter((item) => !item.hookClassification);
+  return items.filter((item) => {
+    const classification = item.hookClassification;
+    const label = classification?.type === 'influ' ? influNames.get(classification.value) : classification?.value;
+    return (label && filters.has(label)) || itemTags(item).some((tag) => filters.has(tag));
+  });
+}
+
 export function shuffled<T>(items: T[], random: () => number = Math.random) {
   const output = [...items];
   for (let index = output.length - 1; index > 0; index -= 1) {

@@ -26,7 +26,9 @@ const MAX_PUBLIC_ID_LENGTH = 180;
 const UPLOAD_FOLDERS = new Set(['hooks', 'screenrecordings', 'musics', 'influs']);
 const HOOK_PREFIXES = ['hooks/', 'hooks-face-reaction/', 'hooks-shocked-face/', 'hooks-surprised-face/'];
 const HOOK_CATEGORIES_PREFIX = 'hook-categories/';
+const HOOK_CATEGORIES_KEY = 'hook-categories.json';
 const HOOK_CLASSIFICATIONS_PREFIX = 'hook-classifications/';
+type HookCategory = { id: string; name: string };
 const DELETABLE_PREFIXES = [...HOOK_PREFIXES, 'screenrecordings/', 'musics/', 'influs/'];
 const CONTAINER_READ_PREFIXES = [...HOOK_PREFIXES, 'screenrecordings/', 'musics/'];
 const CONTAINER_WRITE_PREFIXES = ['montages/', 'posters/'];
@@ -172,21 +174,32 @@ async function listPrefix(bucket: R2Bucket, prefix: string, withMetadata = true)
   return objects;
 }
 
+async function readHookCategories(bucket: R2Bucket) {
+  const registry = await bucket.get(HOOK_CATEGORIES_KEY);
+  if (registry) return { categories: await registry.json<HookCategory[]>(), etag: registry.etag };
+
+  // Existing classifications use the original category name as their identifier.
+  const legacy = await listPrefix(bucket, HOOK_CATEGORIES_PREFIX);
+  const categories = legacy.flatMap(({ customMetadata }) =>
+    customMetadata?.name ? [{ id: customMetadata.name, name: customMetadata.name }] : [],
+  );
+  return { categories, etag: null };
+}
+
 async function listLibrary(request: Request, env: Env) {
   const origin = new URL(request.url).origin;
   // posters/ is no longer listed on every call: /api/poster serves the stored poster
   // (or generates it once) and its versioned URL lets the app cache it.
-  const [hookGroups, captures, musiques, textObjects, influs, categories, classifications] = await Promise.all([
+  const [hookGroups, captures, musiques, textObjects, influs, { categories }, classifications] = await Promise.all([
     Promise.all(HOOK_PREFIXES.map(prefix => listPrefix(env.MEDIA, prefix))),
     listPrefix(env.MEDIA, 'screenrecordings/'),
     listPrefix(env.MEDIA, 'musics/'),
     listPrefix(env.MEDIA, 'textes/', false),
     listPrefix(env.MEDIA, 'influs/'),
-    listPrefix(env.MEDIA, HOOK_CATEGORIES_PREFIX),
+    readHookCategories(env.MEDIA),
     listPrefix(env.MEDIA, HOOK_CLASSIFICATIONS_PREFIX),
   ]);
-  const hookCategories = categories.flatMap(({ customMetadata }) => customMetadata?.name ? [customMetadata.name] : []);
-  const categoryNames = new Set(hookCategories);
+  const categoryNames = new Map(categories.map(({ id, name }) => [id, name]));
   const influVersions = new Map(influs.map(({ key, version }) => [key, version]));
   const classificationByHook = new Map(classifications.map(({ key, customMetadata }) => [
     key.slice(HOOK_CLASSIFICATIONS_PREFIX.length), customMetadata,
@@ -210,10 +223,11 @@ async function listLibrary(request: Request, env: Env) {
     const item = mapVideo(object);
     if (!metadata || metadata.hookVersion !== object.version) return item;
     const { type, value, influVersion } = metadata;
-    if ((type === 'influ' && influVersion && influVersions.get(value) === influVersion)
-      || (type === 'category' && categoryNames.has(value))) {
+    if (type === 'influ' && influVersion && influVersions.get(value) === influVersion) {
       return { ...item, hookClassification: { type, value } };
     }
+    const categoryName = type === 'category' ? categoryNames.get(value) : undefined;
+    if (categoryName) return { ...item, hookClassification: { type, value: categoryName } };
     return item;
   };
 
@@ -253,25 +267,45 @@ async function listLibrary(request: Request, env: Env) {
       resource_type: 'image',
     })).sort(newestFirst),
     textes,
-    hookCategories,
+    hookCategories: categories.map(({ name }) => name),
   });
 }
 
-function hookCategoryKey(name: string) {
-  return `${HOOK_CATEGORIES_PREFIX}${encodeURIComponent(name)}`;
+function normalizeHookCategoryName(input: unknown) {
+  const { valid, value } = normalizeTag(input);
+  const name = value?.normalize('NFC');
+  return valid && name && name.length <= MAX_TAG_LENGTH && !/[\p{Cc}\p{Cs}]/u.test(name) ? name : null;
 }
 
-async function addHookCategory(request: Request, env: Env) {
-  if (request.method !== 'POST') return error('Méthode non autorisée.', 405);
-  const body = await request.json<{ name?: unknown }>().catch(() => null);
-  const { valid, value: name } = normalizeTag(body?.name);
-  if (!valid || !name || /[\p{Cc}\p{Cs}]/u.test(name)) {
+async function writeHookCategory(request: Request, env: Env) {
+  const renaming = request.method === 'PUT';
+  if (!renaming && request.method !== 'POST') return error('Méthode non autorisée.', 405);
+  const body = await request.json<{ name?: unknown; previousName?: unknown }>().catch(() => null);
+  const name = normalizeHookCategoryName(body?.name);
+  const previousName = renaming ? normalizeHookCategoryName(body?.previousName) : null;
+  if (!name || (renaming && !previousName)) {
     return error(`Le nom de la catégorie doit contenir entre 1 et ${MAX_TAG_LENGTH} caractères.`);
   }
 
-  const normalizedName = name.normalize('NFC');
-  await env.MEDIA.put(hookCategoryKey(normalizedName), '', { customMetadata: { name: normalizedName } });
-  return json({ name: normalizedName });
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const { categories, etag } = await readHookCategories(env.MEDIA);
+    const existing = categories.find(category => category.name === name);
+    const previous = categories.find(category => category.name === previousName);
+    if (renaming && !previous) return error('Catégorie introuvable.', 404);
+    if (existing) {
+      if (renaming && existing !== previous) return error('Cette catégorie existe déjà.', 409);
+      return json({ name });
+    }
+
+    const next = previous
+      ? categories.map(category => category === previous ? { ...category, name } : category)
+      : [...categories, { id: `category:${crypto.randomUUID()}`, name }];
+    const written = await env.MEDIA.put(HOOK_CATEGORIES_KEY, JSON.stringify(next), {
+      onlyIf: etag ? { etagMatches: etag } : { etagDoesNotMatch: '*' },
+    });
+    if (written) return json({ name });
+  }
+  return error('Les catégories ont changé. Réessaie dans un instant.', 409);
 }
 
 async function classifyHook(request: Request, env: Env) {
@@ -301,7 +335,10 @@ async function classifyHook(request: Request, env: Env) {
     if (!influ) return error('Influenceur introuvable.', 404);
     customMetadata.influVersion = influ.version;
   } else if (type === 'category' && value.length <= MAX_TAG_LENGTH) {
-    if (!await env.MEDIA.head(hookCategoryKey(value))) return error('Catégorie introuvable.', 404);
+    const { categories } = await readHookCategories(env.MEDIA);
+    const category = categories.find(category => category.name === value);
+    if (!category) return error('Catégorie introuvable.', 404);
+    customMetadata.value = category.id;
   } else {
     return error('Classement invalide.');
   }
@@ -699,7 +736,7 @@ export default {
       if (url.pathname === '/api/list') return request.method === 'GET' ? listLibrary(request, env) : error('Méthode non autorisée.', 405);
       if (url.pathname === '/api/scrap') return handleScrap(request, env);
       if (url.pathname === '/api/sign-upload') return signUpload(request, env);
-      if (url.pathname === '/api/hook-categories') return await addHookCategory(request, env);
+      if (url.pathname === '/api/hook-categories') return await writeHookCategory(request, env);
       if (url.pathname === '/api/hook-classification') return await classifyHook(request, env);
       if (url.pathname === '/api/delete') return deleteMedia(request, env);
       if (url.pathname === '/api/add-text') return addText(request, env);

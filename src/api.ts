@@ -151,11 +151,11 @@ export async function addText(text: string, tag?: string) {
   await parseResponse<{ message: string }>(response);
 }
 
-export async function addHookCategory(name: string) {
+export async function saveHookCategory(name: string, previousName?: string) {
   const response = await fetch(apiUrl('/api/hook-categories'), {
-    method: 'POST',
+    method: previousName === undefined ? 'POST' : 'PUT',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ name }),
+    body: JSON.stringify({ name, previousName }),
     signal: AbortSignal.timeout(LIBRARY_TIMEOUT_MS),
   });
   await parseResponse<{ name: string }>(response);

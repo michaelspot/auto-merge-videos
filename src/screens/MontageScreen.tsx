@@ -27,16 +27,16 @@ import {
 import { activateKeepAwakeAsync, deactivateKeepAwake } from 'expo-keep-awake';
 import * as Haptics from 'expo-haptics';
 
-import { addHookCategory, classifyHook, deleteMedia, generateSingle } from '../api';
+import { classifyHook, deleteMedia, generateSingle, saveHookCategory } from '../api';
 import { PrimaryButton } from '../components/Button';
 import { GenerationStatus } from '../components/GenerationStatus';
-import { HookClassificationModal } from '../components/HookClassificationModal';
+import { HookClassificationModal, type HookClassificationAction } from '../components/HookClassificationModal';
 import { MediaSelector } from '../components/MediaSelector';
 import { ResultCard } from '../components/ResultCard';
 import { TagChips } from '../components/Tags';
 import { colors, radii, spacing } from '../theme';
 import type { ClipTrim, GeneratedVideo, GenerationProgress, HookClassification, MediaItem, MediaLibrary } from '../types';
-import { errorMessage, filterByTags, influName, itemTags, mediaId, uniqueTags } from '../utils';
+import { errorMessage, filterByTags, filterHooks, influName, mediaId, uniqueTags } from '../utils';
 
 interface MontageScreenProps {
   library: MediaLibrary;
@@ -80,6 +80,7 @@ interface MontageFlowContextValue {
   selectHook: (index: number) => void;
   selectCapture: (index: number) => void;
   toggleHookFilter: (tag: string) => void;
+  replaceHookFilter: (previousName: string, name: string) => void;
   toggleCaptureFilter: (tag: string) => void;
   handleDelete: (item: MediaItem) => void;
   generate: () => Promise<void>;
@@ -130,6 +131,8 @@ interface SelectionStepProps {
   onRefresh: () => Promise<void>;
   onDelete: (item: MediaItem) => void;
   onAddCategory?: () => void;
+  categoryTags?: string[];
+  onRenameCategory?: (name: string) => void;
   onClassifyHook?: () => void;
 }
 
@@ -153,6 +156,8 @@ function SelectionStep({
   onRefresh,
   onDelete,
   onAddCategory,
+  categoryTags,
+  onRenameCategory,
   onClassifyHook,
 }: SelectionStepProps) {
   const [selectorMaxHeight, setSelectorMaxHeight] = useState<number>();
@@ -212,6 +217,8 @@ function SelectionStep({
             <TagChips
               disabled={disabled}
               emptyLabel={onAddCategory ? undefined : 'Aucun filtre disponible'}
+              longPressTags={categoryTags}
+              onLongPressTag={onRenameCategory}
               onToggle={onToggleFilter}
               selected={filters}
               tags={tags}
@@ -245,17 +252,17 @@ function HookStepScreen({ navigation }: NativeStackScreenProps<MontageStackParam
   const flow = useMontageFlow();
   const focused = useIsFocused();
   const goToCapture = useCallback(() => navigation.navigate('Capture'), [navigation]);
-  const [modal, setModal] = useState<{ mode: 'add' } | { mode: 'classify'; hook: MediaItem } | null>(null);
+  const [modal, setModal] = useState<HookClassificationAction | null>(null);
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const savingRef = useRef(false);
 
-  const openModal = (nextModal: NonNullable<typeof modal>) => {
+  const openModal = (nextModal: HookClassificationAction) => {
     setSaveError(null);
     setModal(nextModal);
   };
 
-  const save = async (write: () => Promise<void>) => {
+  const save = async (write: () => Promise<void>, afterRefresh?: () => void) => {
     if (savingRef.current || flow.selectionDisabled) return;
     savingRef.current = true;
     setSaving(true);
@@ -264,10 +271,11 @@ function HookStepScreen({ navigation }: NativeStackScreenProps<MontageStackParam
     try {
       await write();
       await flow.onRefresh();
+      afterRefresh?.();
       setModal(null);
       void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => undefined);
     } catch (error) {
-      setSaveError(errorMessage(error, 'Impossible d’enregistrer le classement.'));
+      setSaveError(errorMessage(error, 'Impossible d’enregistrer la modification.'));
     } finally {
       savingRef.current = false;
       setSaving(false);
@@ -279,15 +287,24 @@ function HookStepScreen({ navigation }: NativeStackScreenProps<MontageStackParam
     if (modal?.mode === 'classify') void save(() => classifyHook(modal.hook.public_id, classification));
   };
 
+  const saveCategoryName = (name: string) => {
+    const previousName = modal?.mode === 'rename' ? modal.name : undefined;
+    const restoreFilter = previousName && flow.hookFilters.has(previousName)
+      ? () => flow.replaceHookFilter(previousName, name)
+      : undefined;
+    void save(() => saveHookCategory(name, previousName), restoreFilter);
+  };
+
   return (
     <>
       <SelectionStep
         actionDisabled={flow.selectionDisabled || !flow.selectedHook}
         actionLabel="Suivant"
         active={flow.active && focused}
+        categoryTags={flow.hookCategories}
         currentIndex={flow.hookIndex}
         disabled={flow.selectionDisabled}
-        emptyLabel="Aucun hook dans ce filtre."
+        emptyLabel={flow.hookFilters.size === 0 ? 'Aucun hook à classer.' : 'Aucun hook dans ce filtre.'}
         filters={flow.hookFilters}
         items={flow.filteredHooks}
         onAction={goToCapture}
@@ -296,6 +313,7 @@ function HookStepScreen({ navigation }: NativeStackScreenProps<MontageStackParam
         onClassifyHook={() => { if (flow.selectedHook) openModal({ mode: 'classify', hook: flow.selectedHook }); }}
         onDelete={flow.handleDelete}
         onRefresh={flow.onRefresh}
+        onRenameCategory={(name) => openModal({ mode: 'rename', name })}
         onToggleFilter={flow.toggleHookFilter}
         onTrimChange={flow.onTrimChange}
         refreshing={flow.refreshing}
@@ -304,14 +322,13 @@ function HookStepScreen({ navigation }: NativeStackScreenProps<MontageStackParam
       />
       {modal ? (
         <HookClassificationModal
+          action={modal}
           categories={flow.hookCategories}
           error={saveError}
-          hook={modal.mode === 'classify' ? modal.hook : null}
           influs={flow.influs}
-          mode={modal.mode}
-          onAdd={(name) => void save(() => addHookCategory(name))}
           onClassify={saveClassification}
           onClose={() => { if (!savingRef.current) setModal(null); }}
+          onSaveName={saveCategoryName}
           saving={saving}
         />
       ) : null}
@@ -464,14 +481,10 @@ export function MontageScreen({
     [influNames, library.hookCategories, library.hooks],
   );
   const captureTags = useMemo(() => uniqueTags(library.captures), [library.captures]);
-  const filteredHooks = useMemo(() => {
-    if (hookFilters.size === 0) return library.hooks;
-    return library.hooks.filter((item) => {
-      const classification = item.hookClassification;
-      const label = classification?.type === 'influ' ? influNames.get(classification.value) : classification?.value;
-      return (label && hookFilters.has(label)) || itemTags(item).some((tag) => hookFilters.has(tag));
-    });
-  }, [hookFilters, influNames, library.hooks]);
+  const filteredHooks = useMemo(
+    () => filterHooks(library.hooks, hookFilters, influNames),
+    [hookFilters, influNames, library.hooks],
+  );
   const filteredCaptures = useMemo(
     () => filterByTags(library.captures, captureFilters),
     [captureFilters, library.captures],
@@ -582,6 +595,15 @@ export function MontageScreen({
     [clearGeneratedOutput],
   );
 
+  const replaceHookFilter = useCallback((previousName: string, name: string) => {
+    setHookFilters((current) => {
+      const next = new Set(current);
+      next.delete(previousName);
+      next.add(name);
+      return next;
+    });
+  }, []);
+
   const toggleCaptureFilter = useCallback(
     (tag: string) => {
       setCaptureFilters((current) => toggleSetValue(current, tag));
@@ -684,6 +706,7 @@ export function MontageScreen({
       selectHook,
       selectCapture,
       toggleHookFilter,
+      replaceHookFilter,
       toggleCaptureFilter,
       handleDelete,
       generate: handleGenerate,
@@ -711,6 +734,7 @@ export function MontageScreen({
       onRefresh,
       progress,
       refreshing,
+      replaceHookFilter,
       result,
       selectedCapture,
       selectedHook,

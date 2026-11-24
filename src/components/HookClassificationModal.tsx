@@ -7,25 +7,33 @@ import type { HookClassification, MediaItem } from '../types';
 import { influName } from '../utils';
 import { PrimaryButton } from './Button';
 
+export type HookClassificationAction =
+  | { mode: 'add' }
+  | { mode: 'rename'; name: string }
+  | { mode: 'classify'; hook: MediaItem };
+
 interface HookClassificationModalProps {
-  mode: 'add' | 'classify';
-  hook: MediaItem | null;
+  action: HookClassificationAction;
   influs: MediaItem[];
   categories: string[];
   saving: boolean;
   error: string | null;
   onClose: () => void;
-  onAdd: (name: string) => void;
+  onSaveName: (name: string) => void;
   onClassify: (classification: HookClassification | null) => void;
 }
 
 export function HookClassificationModal({
-  mode, hook, influs, categories, saving, error, onClose, onAdd, onClassify,
+  action, influs, categories, saving, error, onClose, onSaveName, onClassify,
 }: HookClassificationModalProps) {
-  const [name, setName] = useState('');
-  const title = mode === 'add' ? 'Ajouter une catégorie' : 'Classer le hook';
+  const { mode } = action;
+  const originalName = action.mode === 'rename' ? action.name : '';
+  const hook = action.mode === 'classify' ? action.hook : null;
+  const [name, setName] = useState(originalName);
+  const title = { add: 'Ajouter une catégorie', rename: 'Renommer la catégorie', classify: 'Classer le hook' }[mode];
   const normalizedName = name.trim().normalize('NFC');
-  const canAdd = !saving && !!normalizedName && !categories.includes(normalizedName);
+  const duplicateName = normalizedName !== originalName && categories.includes(normalizedName);
+  const canSaveName = !saving && !!normalizedName && normalizedName !== originalName && !duplicateName;
 
   const renderChoice = (type: HookClassification['type'], value: string, label: string, subtitle?: string) => {
     const selected = hook?.hookClassification?.type === type && hook.hookClassification.value === value;
@@ -57,7 +65,7 @@ export function HookClassificationModal({
               <Ionicons color={colors.textMuted} name="close" size={23} />
             </Pressable>
           </View>
-          {mode === 'add' ? (
+          {mode !== 'classify' ? (
             <>
               <TextInput
                 accessibilityLabel="Nom de la catégorie"
@@ -65,15 +73,20 @@ export function HookClassificationModal({
                 editable={!saving}
                 maxLength={64}
                 onChangeText={setName}
-                onSubmitEditing={() => { if (canAdd) onAdd(normalizedName); }}
+                onSubmitEditing={() => { if (canSaveName) onSaveName(normalizedName); }}
                 placeholder="Nom de la catégorie"
                 placeholderTextColor={colors.textFaint}
                 returnKeyType="done"
                 style={styles.input}
                 value={name}
               />
-              {categories.includes(normalizedName) ? <Text style={styles.subtitle}>Cette catégorie existe déjà.</Text> : null}
-              <PrimaryButton compact disabled={!canAdd} label={saving ? 'Ajout…' : 'Ajouter'} onPress={() => onAdd(normalizedName)} />
+              {duplicateName ? <Text style={styles.subtitle}>Cette catégorie existe déjà.</Text> : null}
+              <PrimaryButton
+                compact
+                disabled={!canSaveName}
+                label={saving ? 'Enregistrement…' : mode === 'rename' ? 'Renommer' : 'Ajouter'}
+                onPress={() => onSaveName(normalizedName)}
+              />
             </>
           ) : (
             <>
