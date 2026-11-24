@@ -52,5 +52,47 @@ test('photo upload signatures preserve the image MIME type, extension and tag', 
 
 test('an empty photo library stays compatible with the existing media collections', async () => {
   const response = await worker.fetch(request('/api/list'), { MEDIA: { list: async () => ({ objects: [], truncated: false }) } });
-  assert.deepEqual(await response.json(), { hooks: [], captures: [], musiques: [], influs: [], textes: [] });
+  assert.deepEqual(await response.json(), { hooks: [], captures: [], musiques: [], influs: [], textes: [], hookCategories: [] });
+});
+
+test('classifies an already imported hook without modifying the video or its original tags', async () => {
+  const hookId = 'hooks-face-reaction/already-imported.mp4';
+  const influId = 'influs/alice.jpg';
+  const uploaded = new Date('2026-09-08T12:00:00Z');
+  const hook = { key: hookId, uploaded, size: 123, version: 'hook-1' };
+  const influ = { key: influId, uploaded, size: 456, version: 'influ-1', customMetadata: { tags: 'Alice' } };
+  const objects = new Map([[hookId, hook], [influId, influ]]);
+  const env = { MEDIA: {
+    list: async ({ prefix }) => ({ objects: [...objects.values()].filter(item => item.key.startsWith(prefix)), truncated: false }),
+    head: async (key) => objects.get(key) ?? null,
+    put: async (key, _, { customMetadata }) => objects.set(key, { key, uploaded, customMetadata }),
+    delete: async (key) => objects.delete(key),
+  } };
+  const send = (path, method, body) => worker.fetch(request(path, {
+    method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+  }), env);
+  const list = async () => (await worker.fetch(request('/api/list'), env)).json();
+  const classify = (classification) => send('/api/hook-classification', 'PUT', { hookId, classification });
+
+  const name = 'Réactions / été';
+  assert.equal((await send('/api/hook-categories', 'POST', { name: ` ${name} ` })).status, 200);
+  assert.deepEqual((await list()).hookCategories, [name]);
+
+  const association = { type: 'influ', value: influId };
+  assert.equal((await classify(association)).status, 200);
+  const [assigned] = (await list()).hooks;
+  assert.deepEqual(assigned.hookClassification, association);
+  assert.deepEqual(assigned.tags, ['face reaction']);
+  assert.equal(assigned.lastModified, uploaded.toISOString());
+  assert.equal(objects.get(hookId), hook);
+
+  objects.set(influId, { ...influ, version: 'influ-2' });
+  assert.equal((await list()).hooks[0].hookClassification, undefined);
+  assert.equal((await classify({ type: 'influ', value: 'influs/missing.jpg' })).status, 404);
+
+  const category = { type: 'category', value: name };
+  assert.equal((await classify(category)).status, 200);
+  assert.deepEqual((await list()).hooks[0].hookClassification, category);
+  assert.equal((await classify(null)).status, 200);
+  assert.equal((await list()).hooks[0].hookClassification, undefined);
 });

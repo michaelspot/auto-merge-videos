@@ -25,6 +25,8 @@ const MAX_TEXT_LENGTH = 500;
 const MAX_PUBLIC_ID_LENGTH = 180;
 const UPLOAD_FOLDERS = new Set(['hooks', 'screenrecordings', 'musics', 'influs']);
 const HOOK_PREFIXES = ['hooks/', 'hooks-face-reaction/', 'hooks-shocked-face/', 'hooks-surprised-face/'];
+const HOOK_CATEGORIES_PREFIX = 'hook-categories/';
+const HOOK_CLASSIFICATIONS_PREFIX = 'hook-classifications/';
 const DELETABLE_PREFIXES = [...HOOK_PREFIXES, 'screenrecordings/', 'musics/', 'influs/'];
 const CONTAINER_READ_PREFIXES = [...HOOK_PREFIXES, 'screenrecordings/', 'musics/'];
 const CONTAINER_WRITE_PREFIXES = ['montages/', 'posters/'];
@@ -174,13 +176,21 @@ async function listLibrary(request: Request, env: Env) {
   const origin = new URL(request.url).origin;
   // posters/ is no longer listed on every call: /api/poster serves the stored poster
   // (or generates it once) and its versioned URL lets the app cache it.
-  const [hookGroups, captures, musiques, textObjects, influs] = await Promise.all([
+  const [hookGroups, captures, musiques, textObjects, influs, categories, classifications] = await Promise.all([
     Promise.all(HOOK_PREFIXES.map(prefix => listPrefix(env.MEDIA, prefix))),
     listPrefix(env.MEDIA, 'screenrecordings/'),
     listPrefix(env.MEDIA, 'musics/'),
     listPrefix(env.MEDIA, 'textes/', false),
     listPrefix(env.MEDIA, 'influs/'),
+    listPrefix(env.MEDIA, HOOK_CATEGORIES_PREFIX),
+    listPrefix(env.MEDIA, HOOK_CLASSIFICATIONS_PREFIX),
   ]);
+  const hookCategories = categories.flatMap(({ customMetadata }) => customMetadata?.name ? [customMetadata.name] : []);
+  const categoryNames = new Set(hookCategories);
+  const influVersions = new Map(influs.map(({ key, version }) => [key, version]));
+  const classificationByHook = new Map(classifications.map(({ key, customMetadata }) => [
+    key.slice(HOOK_CLASSIFICATIONS_PREFIX.length), customMetadata,
+  ]));
 
   const mapVideo = (object: R2Object) => {
     return {
@@ -193,6 +203,18 @@ async function listLibrary(request: Request, env: Env) {
       tags: tagsFor(object),
       resource_type: 'video',
     };
+  };
+
+  const mapHook = (object: R2Object) => {
+    const metadata = classificationByHook.get(object.key);
+    const item = mapVideo(object);
+    if (!metadata || metadata.hookVersion !== object.version) return item;
+    const { type, value, influVersion } = metadata;
+    if ((type === 'influ' && influVersion && influVersions.get(value) === influVersion)
+      || (type === 'category' && categoryNames.has(value))) {
+      return { ...item, hookClassification: { type, value } };
+    }
+    return item;
   };
 
   let textes: Array<{ text: string; tags: string[] }> = [];
@@ -222,7 +244,7 @@ async function listLibrary(request: Request, env: Env) {
     b.lastModified.localeCompare(a.lastModified);
 
   return json({
-    hooks: hookGroups.flat().map(mapVideo).sort(newestFirst),
+    hooks: hookGroups.flat().map(mapHook).sort(newestFirst),
     captures: captures.map(mapVideo).sort(newestFirst),
     musiques: musiques.map(object => ({ ...mapVideo(object), posterUrl: undefined })).sort(newestFirst),
     influs: influs.map(object => ({
@@ -231,7 +253,61 @@ async function listLibrary(request: Request, env: Env) {
       resource_type: 'image',
     })).sort(newestFirst),
     textes,
+    hookCategories,
   });
+}
+
+function hookCategoryKey(name: string) {
+  return `${HOOK_CATEGORIES_PREFIX}${encodeURIComponent(name)}`;
+}
+
+async function addHookCategory(request: Request, env: Env) {
+  if (request.method !== 'POST') return error('Méthode non autorisée.', 405);
+  const body = await request.json<{ name?: unknown }>().catch(() => null);
+  const { valid, value: name } = normalizeTag(body?.name);
+  if (!valid || !name || /[\p{Cc}\p{Cs}]/u.test(name)) {
+    return error(`Le nom de la catégorie doit contenir entre 1 et ${MAX_TAG_LENGTH} caractères.`);
+  }
+
+  const normalizedName = name.normalize('NFC');
+  await env.MEDIA.put(hookCategoryKey(normalizedName), '', { customMetadata: { name: normalizedName } });
+  return json({ name: normalizedName });
+}
+
+async function classifyHook(request: Request, env: Env) {
+  if (request.method !== 'PUT') return error('Méthode non autorisée.', 405);
+  const body = await request.json<{
+    hookId?: unknown;
+    classification?: { type?: unknown; value?: unknown } | null;
+  }>().catch(() => null);
+  const hookId = body?.hookId;
+  if (typeof hookId !== 'string' || hookId.length > 512 || !HOOK_PREFIXES.some(prefix => hookId.startsWith(prefix))) {
+    return error('Hook invalide.');
+  }
+  const hook = await env.MEDIA.head(hookId);
+  if (!hook) return error('Hook introuvable.', 404);
+
+  const key = `${HOOK_CLASSIFICATIONS_PREFIX}${hookId}`;
+  if (body?.classification === null) {
+    await env.MEDIA.delete(key);
+    return json({ classification: null });
+  }
+
+  const { type, value } = body?.classification ?? {};
+  if (typeof value !== 'string' || !value || /[\p{Cc}\p{Cs}]/u.test(value)) return error('Classement invalide.');
+  const customMetadata = { value, hookVersion: hook.version, influVersion: '' };
+  if (type === 'influ' && value.startsWith('influs/') && value.length <= 512) {
+    const influ = await env.MEDIA.head(value);
+    if (!influ) return error('Influenceur introuvable.', 404);
+    customMetadata.influVersion = influ.version;
+  } else if (type === 'category' && value.length <= MAX_TAG_LENGTH) {
+    if (!await env.MEDIA.head(hookCategoryKey(value))) return error('Catégorie introuvable.', 404);
+  } else {
+    return error('Classement invalide.');
+  }
+
+  await env.MEDIA.put(key, '', { customMetadata: { ...customMetadata, type } });
+  return json({ classification: { type, value } });
 }
 
 async function signUpload(request: Request, env: Env) {
@@ -293,7 +369,9 @@ async function deleteMedia(request: Request, env: Env) {
   if (!object) return error('Fichier introuvable.', 404);
   const posterKey = posterKeyFor(key);
   const failureKey = posterFailureKeyFor(key);
-  await env.MEDIA.delete(posterKey && failureKey ? [key, posterKey, failureKey] : [key]);
+  const deleteKeys = posterKey && failureKey ? [key, posterKey, failureKey] : [key];
+  if (HOOK_PREFIXES.some(prefix => key.startsWith(prefix))) deleteKeys.push(`${HOOK_CLASSIFICATIONS_PREFIX}${key}`);
+  await env.MEDIA.delete(deleteKeys);
   return json({ message: 'Fichier supprimé', publicId: key });
 }
 
@@ -621,6 +699,8 @@ export default {
       if (url.pathname === '/api/list') return request.method === 'GET' ? listLibrary(request, env) : error('Méthode non autorisée.', 405);
       if (url.pathname === '/api/scrap') return handleScrap(request, env);
       if (url.pathname === '/api/sign-upload') return signUpload(request, env);
+      if (url.pathname === '/api/hook-categories') return await addHookCategory(request, env);
+      if (url.pathname === '/api/hook-classification') return await classifyHook(request, env);
       if (url.pathname === '/api/delete') return deleteMedia(request, env);
       if (url.pathname === '/api/add-text') return addText(request, env);
       if (url.pathname === '/api/merge') return request.method === 'GET' ? forwardContainer(request, env, 'merge') : error('Méthode non autorisée.', 405);

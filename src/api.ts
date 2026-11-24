@@ -7,6 +7,7 @@ import type {
   BulkCombination,
   ClipTrim,
   GeneratedVideo,
+  HookClassification,
   MediaKind,
   MediaItem,
   MediaLibrary,
@@ -129,6 +130,7 @@ export async function loadLibrary(): Promise<MediaLibrary> {
     musiques: newestMediaFirst(data.musiques),
     influs: newestMediaFirst(Array.isArray(data.influs) ? data.influs : []),
     textes: data.textes,
+    hookCategories: Array.isArray(data.hookCategories) ? data.hookCategories : [],
   };
 }
 
@@ -147,6 +149,26 @@ export async function addText(text: string, tag?: string) {
     body: JSON.stringify({ text, ...(tag ? { tag } : {}) }),
   });
   await parseResponse<{ message: string }>(response);
+}
+
+export async function addHookCategory(name: string) {
+  const response = await fetch(apiUrl('/api/hook-categories'), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name }),
+    signal: AbortSignal.timeout(LIBRARY_TIMEOUT_MS),
+  });
+  await parseResponse<{ name: string }>(response);
+}
+
+export async function classifyHook(hookId: string, classification: HookClassification | null) {
+  const response = await fetch(apiUrl('/api/hook-classification'), {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ hookId, classification }),
+    signal: AbortSignal.timeout(LIBRARY_TIMEOUT_MS),
+  });
+  await parseResponse<{ classification: HookClassification | null }>(response);
 }
 
 const uploadFolders: Record<MediaKind, string> = {

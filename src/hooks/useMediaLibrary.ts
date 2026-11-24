@@ -54,6 +54,7 @@ export function useMediaLibrary(enabled = true) {
       && previous.musiques === library.musiques
       && previous.influs === library.influs
       && previous.textes === library.textes
+      && previous.hookCategories === library.hookCategories
         ? previous
         : { ...library, hooks, captures };
     lastEdited.current = next;

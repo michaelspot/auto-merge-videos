@@ -39,6 +39,10 @@ export function itemTags(item: MediaItem | TextItem) {
   return Array.isArray(item.tags) ? item.tags : [];
 }
 
+export function influName(item: MediaItem) {
+  return itemTags(item)[0]?.trim() || item.name.replace(/\.[^.]+$/, '') || item.name;
+}
+
 export function uniqueTags(items: Array<MediaItem | TextItem>) {
   return [...new Set(items.flatMap(itemTags))].sort((a, b) => a.localeCompare(b));
 }

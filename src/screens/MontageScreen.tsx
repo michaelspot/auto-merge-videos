@@ -12,6 +12,7 @@ import {
   AccessibilityInfo,
   Alert,
   type LayoutChangeEvent,
+  Pressable,
   ScrollView,
   StyleSheet,
   Text,
@@ -26,15 +27,16 @@ import {
 import { activateKeepAwakeAsync, deactivateKeepAwake } from 'expo-keep-awake';
 import * as Haptics from 'expo-haptics';
 
-import { deleteMedia, generateSingle } from '../api';
+import { addHookCategory, classifyHook, deleteMedia, generateSingle } from '../api';
 import { PrimaryButton } from '../components/Button';
 import { GenerationStatus } from '../components/GenerationStatus';
+import { HookClassificationModal } from '../components/HookClassificationModal';
 import { MediaSelector } from '../components/MediaSelector';
 import { ResultCard } from '../components/ResultCard';
 import { TagChips } from '../components/Tags';
 import { colors, radii, spacing } from '../theme';
-import type { ClipTrim, GeneratedVideo, GenerationProgress, MediaItem, MediaLibrary } from '../types';
-import { errorMessage, filterByTags, mediaId, uniqueTags } from '../utils';
+import type { ClipTrim, GeneratedVideo, GenerationProgress, HookClassification, MediaItem, MediaLibrary } from '../types';
+import { errorMessage, filterByTags, influName, itemTags, mediaId, uniqueTags } from '../utils';
 
 interface MontageScreenProps {
   library: MediaLibrary;
@@ -60,6 +62,8 @@ interface MontageFlowContextValue {
   onRefresh: () => Promise<void>;
   onBusyChange: (busy: boolean) => void;
   hookTags: string[];
+  hookCategories: string[];
+  influs: MediaItem[];
   captureTags: string[];
   hookFilters: Set<string>;
   captureFilters: Set<string>;
@@ -125,6 +129,8 @@ interface SelectionStepProps {
   refreshing: boolean;
   onRefresh: () => Promise<void>;
   onDelete: (item: MediaItem) => void;
+  onAddCategory?: () => void;
+  onClassifyHook?: () => void;
 }
 
 function SelectionStep({
@@ -146,6 +152,8 @@ function SelectionStep({
   refreshing,
   onRefresh,
   onDelete,
+  onAddCategory,
+  onClassifyHook,
 }: SelectionStepProps) {
   const [selectorMaxHeight, setSelectorMaxHeight] = useState<number>();
 
@@ -165,6 +173,18 @@ function SelectionStep({
           <Text accessibilityRole="header" style={styles.title}>
             {title}
           </Text>
+          {onClassifyHook ? (
+            <Pressable
+              accessibilityLabel="Classer le hook sélectionné"
+              accessibilityRole="button"
+              disabled={disabled || items.length === 0}
+              onPress={onClassifyHook}
+              style={({ pressed }) => [styles.iconButton, disabled || items.length === 0 ? styles.mutedButton : pressed && styles.pressedButton]}
+            >
+              <Ionicons color={colors.text} name="link-outline" size={18} />
+              <Text style={styles.classifyLabel}>Classer</Text>
+            </Pressable>
+          ) : null}
           <View style={styles.headerAction}>
             <PrimaryButton
               compact
@@ -177,11 +197,21 @@ function SelectionStep({
         </View>
 
         <View style={styles.filters}>
-          <Ionicons color={colors.textFaint} name="options-outline" size={16} />
+          {onAddCategory ? (
+            <Pressable
+              accessibilityLabel="Ajouter une catégorie"
+              accessibilityRole="button"
+              disabled={disabled}
+              onPress={onAddCategory}
+              style={({ pressed }) => [styles.iconButton, disabled ? styles.mutedButton : pressed && styles.pressedButton]}
+            >
+              <Ionicons color={colors.accent} name="add" size={22} />
+            </Pressable>
+          ) : <Ionicons color={colors.textFaint} name="options-outline" size={16} />}
           <View style={styles.filterChips}>
             <TagChips
               disabled={disabled}
-              emptyLabel="Aucun filtre disponible"
+              emptyLabel={onAddCategory ? undefined : 'Aucun filtre disponible'}
               onToggle={onToggleFilter}
               selected={filters}
               tags={tags}
@@ -215,27 +245,77 @@ function HookStepScreen({ navigation }: NativeStackScreenProps<MontageStackParam
   const flow = useMontageFlow();
   const focused = useIsFocused();
   const goToCapture = useCallback(() => navigation.navigate('Capture'), [navigation]);
+  const [modal, setModal] = useState<{ mode: 'add' } | { mode: 'classify'; hook: MediaItem } | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const savingRef = useRef(false);
+
+  const openModal = (nextModal: NonNullable<typeof modal>) => {
+    setSaveError(null);
+    setModal(nextModal);
+  };
+
+  const save = async (write: () => Promise<void>) => {
+    if (savingRef.current || flow.selectionDisabled) return;
+    savingRef.current = true;
+    setSaving(true);
+    setSaveError(null);
+    flow.onBusyChange(true);
+    try {
+      await write();
+      await flow.onRefresh();
+      setModal(null);
+      void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => undefined);
+    } catch (error) {
+      setSaveError(errorMessage(error, 'Impossible d’enregistrer le classement.'));
+    } finally {
+      savingRef.current = false;
+      setSaving(false);
+      flow.onBusyChange(false);
+    }
+  };
+
+  const saveClassification = (classification: HookClassification | null) => {
+    if (modal?.mode === 'classify') void save(() => classifyHook(modal.hook.public_id, classification));
+  };
 
   return (
-    <SelectionStep
-      actionDisabled={flow.selectionDisabled || !flow.selectedHook}
-      actionLabel="Suivant"
-      active={flow.active && focused}
-      currentIndex={flow.hookIndex}
-      disabled={flow.selectionDisabled}
-      emptyLabel="Aucun hook dans ce filtre."
-      filters={flow.hookFilters}
-      items={flow.filteredHooks}
-      onAction={goToCapture}
-      onChangeIndex={flow.selectHook}
-      onDelete={flow.handleDelete}
-      onRefresh={flow.onRefresh}
-      onToggleFilter={flow.toggleHookFilter}
-      onTrimChange={flow.onTrimChange}
-      refreshing={flow.refreshing}
-      tags={flow.hookTags}
-      title="Hook"
-    />
+    <>
+      <SelectionStep
+        actionDisabled={flow.selectionDisabled || !flow.selectedHook}
+        actionLabel="Suivant"
+        active={flow.active && focused}
+        currentIndex={flow.hookIndex}
+        disabled={flow.selectionDisabled}
+        emptyLabel="Aucun hook dans ce filtre."
+        filters={flow.hookFilters}
+        items={flow.filteredHooks}
+        onAction={goToCapture}
+        onAddCategory={() => openModal({ mode: 'add' })}
+        onChangeIndex={flow.selectHook}
+        onClassifyHook={() => { if (flow.selectedHook) openModal({ mode: 'classify', hook: flow.selectedHook }); }}
+        onDelete={flow.handleDelete}
+        onRefresh={flow.onRefresh}
+        onToggleFilter={flow.toggleHookFilter}
+        onTrimChange={flow.onTrimChange}
+        refreshing={flow.refreshing}
+        tags={flow.hookTags}
+        title="Hook"
+      />
+      {modal ? (
+        <HookClassificationModal
+          categories={flow.hookCategories}
+          error={saveError}
+          hook={modal.mode === 'classify' ? modal.hook : null}
+          influs={flow.influs}
+          mode={modal.mode}
+          onAdd={(name) => void save(() => addHookCategory(name))}
+          onClassify={saveClassification}
+          onClose={() => { if (!savingRef.current) setModal(null); }}
+          saving={saving}
+        />
+      ) : null}
+    </>
   );
 }
 
@@ -378,12 +458,20 @@ export function MontageScreen({
   // Synchronous guard: two quick taps both see `generating === false` before re-render.
   const generatingRef = useRef(false);
 
-  const hookTags = useMemo(() => uniqueTags(library.hooks), [library.hooks]);
-  const captureTags = useMemo(() => uniqueTags(library.captures), [library.captures]);
-  const filteredHooks = useMemo(
-    () => filterByTags(library.hooks, hookFilters),
-    [hookFilters, library.hooks],
+  const influNames = useMemo(() => new Map(library.influs.map((item) => [item.public_id, influName(item)])), [library.influs]);
+  const hookTags = useMemo(
+    () => [...new Set([...influNames.values(), ...library.hookCategories, ...uniqueTags(library.hooks)])].sort((a, b) => a.localeCompare(b, 'fr')),
+    [influNames, library.hookCategories, library.hooks],
   );
+  const captureTags = useMemo(() => uniqueTags(library.captures), [library.captures]);
+  const filteredHooks = useMemo(() => {
+    if (hookFilters.size === 0) return library.hooks;
+    return library.hooks.filter((item) => {
+      const classification = item.hookClassification;
+      const label = classification?.type === 'influ' ? influNames.get(classification.value) : classification?.value;
+      return (label && hookFilters.has(label)) || itemTags(item).some((tag) => hookFilters.has(tag));
+    });
+  }, [hookFilters, influNames, library.hooks]);
   const filteredCaptures = useMemo(
     () => filterByTags(library.captures, captureFilters),
     [captureFilters, library.captures],
@@ -578,6 +666,8 @@ export function MontageScreen({
       onRefresh,
       onBusyChange,
       hookTags,
+      hookCategories: library.hookCategories,
+      influs: library.influs,
       captureTags,
       hookFilters,
       captureFilters,
@@ -615,6 +705,8 @@ export function MontageScreen({
       hookFilters,
       hookIndex,
       hookTags,
+      library.hookCategories,
+      library.influs,
       onBusyChange,
       onRefresh,
       progress,
@@ -694,6 +786,22 @@ const styles = StyleSheet.create({
     flex: 1,
     minWidth: 0,
   },
+  iconButton: {
+    minWidth: 44,
+    minHeight: 44,
+    paddingHorizontal: spacing.sm,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: spacing.xs,
+    borderWidth: 1,
+    borderColor: colors.borderStrong,
+    borderRadius: radii.pill,
+    backgroundColor: colors.surfaceRaised,
+  },
+  classifyLabel: { color: colors.text, fontSize: 13, fontWeight: '700' },
+  pressedButton: { opacity: 0.72 },
+  mutedButton: { opacity: 0.42 },
   selectorPage: {
     flex: 1,
     minHeight: 0,

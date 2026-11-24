@@ -7,6 +7,8 @@ export interface ClipTrim {
   end: number;
 }
 
+export type HookClassification = { type: 'influ' | 'category'; value: string };
+
 export interface MediaItem {
   name: string;
   url: string;
@@ -17,6 +19,7 @@ export interface MediaItem {
   tags: string[];
   resource_type?: string;
   trim?: ClipTrim;
+  hookClassification?: HookClassification;
 }
 
 export interface TextItem {
@@ -30,6 +33,7 @@ export interface MediaLibrary {
   musiques: MediaItem[];
   influs: MediaItem[];
   textes: TextItem[];
+  hookCategories: string[];
 }
 
 export interface GeneratedVideo {
@@ -58,4 +62,5 @@ export const EMPTY_LIBRARY: MediaLibrary = {
   musiques: [],
   influs: [],
   textes: [],
+  hookCategories: [],
 };
